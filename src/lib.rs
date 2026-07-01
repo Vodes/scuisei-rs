@@ -2,21 +2,32 @@
 
 pub mod analysis;
 pub mod cli;
+#[cfg(feature = "ffmpeg")]
 mod decoder;
 pub mod detector;
 pub mod error;
 mod formatter;
+#[cfg_attr(
+    all(not(feature = "ffmpeg"), not(test)),
+    expect(
+        dead_code,
+        reason = "postprocessing is used by FFmpeg-backed whole-file analysis, not the live VapourSynth filter"
+    )
+)]
 mod postprocess;
 pub mod simd_metrics;
 mod validation;
 
 #[cfg(feature = "python")]
 mod python;
+#[cfg(feature = "vapoursynth")]
+mod vapoursynth;
 
+#[cfg(feature = "ffmpeg")]
 use crate::cli::OutputFormat;
-pub use analysis::{
-    AnalysisResult, AnalyzeOptions, analyze_keyframes, analyze_pass_decisions, analyze_video,
-};
+#[cfg(feature = "ffmpeg")]
+pub use analysis::{AnalysisResult, analyze_keyframes, analyze_pass_decisions, analyze_video};
+pub use analysis::{AnalyzeOptions, FrameAnalyzer, FrameDecision};
 pub use detector::{DetectorConfig, XvidDetectorConfig};
 pub use error::{SCuiseiError, SCuiseiResult};
 pub use postprocess::PostprocessConfig;
@@ -157,6 +168,7 @@ pub fn write_pass_log<W: Write>(writer: &mut W, pass_decisions: &[bool]) -> SCui
 ///
 /// # Errors
 /// Returns an error if analysis fails or writing formatted output fails.
+#[cfg(feature = "ffmpeg")]
 pub fn run_cli<W: Write>(cli: &cli::Cli, writer: &mut W) -> SCuiseiResult<()> {
     let dump_scores = std::env::var_os("SCUISEI_DUMP_SCORES").is_some();
     let options = AnalyzeOptions::from_cli(cli, dump_scores);

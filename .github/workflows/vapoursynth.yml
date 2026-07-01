@@ -1,0 +1,58 @@
+name: VapourSynth Plugin
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-wheel:
+    name: Build wheel (${{ matrix.arch }})
+    runs-on: ${{ matrix.runs-on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux_x86_64
+            runs-on: ubuntu-latest
+            multiple-target: "1"
+          - arch: linux_aarch64
+            runs-on: ubuntu-24.04-arm
+            multiple-target: "0"
+          - arch: macosx_x86_64
+            runs-on: macos-15-intel
+            multiple-target: "1"
+          - arch: macosx_arm64
+            runs-on: macos-15
+            multiple-target: "0"
+          - arch: win_amd64
+            runs-on: windows-latest
+            multiple-target: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.93
+
+      - name: Build VapourSynth wheel
+        uses: pypa/cibuildwheel@v3.4.0
+        env:
+          SCUISEI_MULTIPLE_TARGET: ${{ matrix.multiple-target }}
+        with:
+          package-dir: vapoursynth
+          output-dir: vapoursynth/dist
+          extras: uv
+
+      - name: Upload VapourSynth artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: vapoursynth-scuisei-${{ matrix.arch }}
+          path: vapoursynth/dist/*

@@ -1,10 +1,12 @@
 use crate::{SCuiseiError, SCuiseiResult};
-use crate::{decoder, detector, postprocess, simd_metrics};
+use crate::{detector, postprocess, simd_metrics};
 use std::path::PathBuf;
+#[cfg(feature = "ffmpeg")]
 use std::sync::OnceLock;
 
 const ADAPTIVE_PROMOTION_MIN_RATIO: f64 = 0.85;
 
+#[cfg(feature = "ffmpeg")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AnalysisTarget {
     Keyframes,
@@ -12,6 +14,7 @@ enum AnalysisTarget {
     Both,
 }
 
+#[cfg(feature = "ffmpeg")]
 impl AnalysisTarget {
     fn needs_keyframes(self) -> bool {
         matches!(self, Self::Keyframes | Self::Both)
@@ -55,6 +58,18 @@ impl AnalysisResult {
     pub fn frame_count(&self) -> usize {
         self.pass_decisions.len()
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+/// Per-frame decision produced by incremental scene detection.
+pub struct FrameDecision {
+    pub frame_index: usize,
+    pub is_cut: bool,
+    pub score: f64,
+    pub threshold: f64,
+    pub hist_distance: f64,
+    pub grid_hist_distance: f64,
+    pub grid_hist_median: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -229,18 +244,18 @@ fn prepare_working_luma(
 
 fn prepare_current_frame<'a>(
     curr_luma: &'a [u8],
-    info: decoder::FrameInfo,
+    width: usize,
+    height: usize,
     native_res: bool,
     curr_small: &'a mut Vec<u8>,
     cache: &'a mut FramePreparationCache,
 ) -> CurrentFrame<'a> {
     let (width, height, pixels, grid_hist_plan) = if native_res {
-        let grid_hist_plan = cache.native_grid_plan(info.width, info.height);
-        (info.width, info.height, curr_luma, grid_hist_plan)
+        let grid_hist_plan = cache.native_grid_plan(width, height);
+        (width, height, curr_luma, grid_hist_plan)
     } else {
-        let (work_w, work_h) =
-            prepare_working_luma(curr_luma, info.width, info.height, curr_small, cache);
-        let grid_hist_plan = &cache.working_plan(info.width, info.height).grid_hist_plan;
+        let (work_w, work_h) = prepare_working_luma(curr_luma, width, height, curr_small, cache);
+        let grid_hist_plan = &cache.working_plan(width, height).grid_hist_plan;
         (work_w, work_h, curr_small.as_slice(), grid_hist_plan)
     };
 
@@ -335,6 +350,125 @@ fn dump_score_line(frame_index: usize, record: DetectionRecord) {
     );
 }
 
+/// Incremental frame analyzer shared by file-based analysis and live filters.
+pub struct FrameAnalyzer {
+    native_res: bool,
+    dump_scores: bool,
+    xvid_detector: detector::XvidDetector,
+    adaptive_detector: detector::Detector,
+    state: DetectionState,
+    curr_small: Vec<u8>,
+    frame_preparation_cache: FramePreparationCache,
+}
+
+impl FrameAnalyzer {
+    /// Create a frame analyzer using the detection-related fields from `options`.
+    ///
+    /// # Errors
+    /// Returns `SCuiseiError::Config` if any detector option is out of range.
+    pub fn new(options: &AnalyzeOptions) -> SCuiseiResult<Self> {
+        options.xvid_config.validate()?;
+        options.adaptive_config.validate()?;
+        Ok(Self {
+            native_res: options.native_res,
+            dump_scores: options.dump_scores,
+            xvid_detector: detector::XvidDetector::new(options.xvid_config),
+            adaptive_detector: detector::Detector::new(options.adaptive_config),
+            state: DetectionState::new(),
+            curr_small: Vec::new(),
+            frame_preparation_cache: FramePreparationCache::new(),
+        })
+    }
+
+    /// Analyze one luma frame. Frames must be supplied in display order.
+    ///
+    /// # Errors
+    /// Returns `SCuiseiError::Config` if the frame dimensions do not match the
+    /// luma buffer length.
+    pub fn push_luma_frame(
+        &mut self,
+        curr_luma: &[u8],
+        width: usize,
+        height: usize,
+    ) -> SCuiseiResult<FrameDecision> {
+        if width == 0 || height == 0 {
+            return Err(SCuiseiError::config(
+                "frame dimensions must be greater than zero",
+            ));
+        }
+        let expected_len = width
+            .checked_mul(height)
+            .ok_or_else(|| SCuiseiError::config("frame dimensions overflow"))?;
+        if curr_luma.len() != expected_len {
+            return Err(SCuiseiError::config(format!(
+                "luma buffer length {} does not match frame dimensions {}x{}",
+                curr_luma.len(),
+                width,
+                height
+            )));
+        }
+
+        let current = prepare_current_frame(
+            curr_luma,
+            width,
+            height,
+            self.native_res,
+            &mut self.curr_small,
+            &mut self.frame_preparation_cache,
+        );
+        let frame_metrics = current.grid_hist_plan.accumulate_frame_metrics(
+            (!self.state.is_first_frame()).then_some(self.state.prev_small.as_slice()),
+            current.pixels,
+        );
+        let snapshot = CurrentFrameSnapshot {
+            width: current.width,
+            height: current.height,
+            hist: frame_metrics.hist,
+            grid_hist: frame_metrics.grid_hist,
+        };
+
+        let frame_index = self.state.frame_index;
+        if self.state.is_first_frame() {
+            self.state
+                .absorb(curr_luma, &mut self.curr_small, self.native_res, &snapshot);
+            return Ok(FrameDecision {
+                frame_index,
+                is_cut: true,
+                score: f64::INFINITY,
+                threshold: f64::INFINITY,
+                hist_distance: 1.0,
+                grid_hist_distance: 1.0,
+                grid_hist_median: 1.0,
+            });
+        }
+
+        let record = analyze_frame(
+            &self.state,
+            &mut self.xvid_detector,
+            &mut self.adaptive_detector,
+            &current,
+            &snapshot,
+            frame_metrics.sad,
+        );
+        if self.dump_scores {
+            dump_score_line(frame_index, record);
+        }
+        self.state
+            .absorb(curr_luma, &mut self.curr_small, self.native_res, &snapshot);
+
+        Ok(FrameDecision {
+            frame_index,
+            is_cut: record.is_cut,
+            score: record.score,
+            threshold: record.threshold,
+            hist_distance: record.hist_distance,
+            grid_hist_distance: record.grid_hist_distance,
+            grid_hist_median: record.grid_hist_median,
+        })
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
 fn ensure_ffmpeg_initialized() -> SCuiseiResult<()> {
     static FFMPEG_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
@@ -351,6 +485,7 @@ fn ensure_ffmpeg_initialized() -> SCuiseiResult<()> {
 /// # Errors
 /// Returns an error if `FFmpeg` initialization fails, the input cannot be decoded,
 /// or frame processing encounters an I/O/codec error.
+#[cfg(feature = "ffmpeg")]
 pub fn analyze_video(options: &AnalyzeOptions) -> SCuiseiResult<AnalysisResult> {
     options.validate()?;
     analyze_video_impl(options, AnalysisTarget::Both)
@@ -360,6 +495,7 @@ pub fn analyze_video(options: &AnalyzeOptions) -> SCuiseiResult<AnalysisResult> 
 ///
 /// # Errors
 /// Returns an error if analysis fails.
+#[cfg(feature = "ffmpeg")]
 pub fn analyze_keyframes(options: &AnalyzeOptions) -> SCuiseiResult<Vec<usize>> {
     options.validate()?;
     analyze_video_impl(options, AnalysisTarget::Keyframes).map(|result| result.keyframes)
@@ -369,26 +505,24 @@ pub fn analyze_keyframes(options: &AnalyzeOptions) -> SCuiseiResult<Vec<usize>> 
 ///
 /// # Errors
 /// Returns an error if analysis fails.
+#[cfg(feature = "ffmpeg")]
 pub fn analyze_pass_decisions(options: &AnalyzeOptions) -> SCuiseiResult<Vec<bool>> {
     options.xvid_config.validate()?;
     options.adaptive_config.validate()?;
     analyze_video_impl(options, AnalysisTarget::PassDecisions).map(|result| result.pass_decisions)
 }
 
+#[cfg(feature = "ffmpeg")]
 fn analyze_video_impl(
     options: &AnalyzeOptions,
     target: AnalysisTarget,
 ) -> SCuiseiResult<AnalysisResult> {
     ensure_ffmpeg_initialized()?;
 
-    let mut decoder = decoder::Decoder::open(&options.input, options.hwdec.as_deref())?;
+    let mut decoder = crate::decoder::Decoder::open(&options.input, options.hwdec.as_deref())?;
     let frame_count_hint = decoder.frame_count_hint();
 
-    let mut xvid_detector = detector::XvidDetector::new(options.xvid_config);
-    let mut adaptive_detector = detector::Detector::new(options.adaptive_config);
-    let mut state = DetectionState::new();
-    let mut curr_small: Vec<u8> = Vec::new();
-    let mut frame_preparation_cache = FramePreparationCache::new();
+    let mut analyzer = FrameAnalyzer::new(options)?;
     let mut frame_stats: Vec<postprocess::FrameCutStats> = if target.needs_keyframes() {
         Vec::with_capacity(frame_count_hint.map_or(0, |count| count.saturating_sub(1)))
     } else {
@@ -401,58 +535,20 @@ fn analyze_video_impl(
     };
 
     decoder.decode_luma_frames(|curr_luma, info| {
-        let current = prepare_current_frame(
-            curr_luma,
-            info,
-            options.native_res,
-            &mut curr_small,
-            &mut frame_preparation_cache,
-        );
-        let frame_metrics = current.grid_hist_plan.accumulate_frame_metrics(
-            (!state.is_first_frame()).then_some(state.prev_small.as_slice()),
-            current.pixels,
-        );
-        let snapshot = CurrentFrameSnapshot {
-            width: current.width,
-            height: current.height,
-            hist: frame_metrics.hist,
-            grid_hist: frame_metrics.grid_hist,
-        };
-
-        if state.is_first_frame() {
-            if target.needs_pass_decisions() {
-                pass_decisions.push(true);
-            }
-            state.absorb(curr_luma, &mut curr_small, options.native_res, &snapshot);
-            return Ok(());
-        }
-
-        let record = analyze_frame(
-            &state,
-            &mut xvid_detector,
-            &mut adaptive_detector,
-            &current,
-            &snapshot,
-            frame_metrics.sad,
-        );
-        if options.dump_scores {
-            dump_score_line(state.frame_index, record);
-        }
+        let decision = analyzer.push_luma_frame(curr_luma, info.width, info.height)?;
         if target.needs_pass_decisions() {
-            pass_decisions.push(record.is_cut);
+            pass_decisions.push(decision.is_cut);
         }
-        if target.needs_keyframes() {
+        if target.needs_keyframes() && decision.frame_index > 0 {
             frame_stats.push(postprocess::FrameCutStats {
-                frame_index: state.frame_index,
-                is_cut: record.is_cut,
-                score: record.score,
-                hist_distance: record.hist_distance,
-                grid_hist_distance: record.grid_hist_distance,
-                grid_hist_median: record.grid_hist_median,
+                frame_index: decision.frame_index,
+                is_cut: decision.is_cut,
+                score: decision.score,
+                hist_distance: decision.hist_distance,
+                grid_hist_distance: decision.grid_hist_distance,
+                grid_hist_median: decision.grid_hist_median,
             });
         }
-
-        state.absorb(curr_luma, &mut curr_small, options.native_res, &snapshot);
         Ok(())
     })?;
 
@@ -469,11 +565,38 @@ fn analyze_video_impl(
 
 #[cfg(test)]
 mod tests {
-    use super::ensure_ffmpeg_initialized;
+    use super::{AnalyzeOptions, FrameAnalyzer};
 
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn ffmpeg_initialization_is_idempotent() {
-        assert!(ensure_ffmpeg_initialized().is_ok());
-        assert!(ensure_ffmpeg_initialized().is_ok());
+        assert!(super::ensure_ffmpeg_initialized().is_ok());
+        assert!(super::ensure_ffmpeg_initialized().is_ok());
+    }
+
+    #[test]
+    fn frame_analyzer_marks_first_frame_as_cut() {
+        let options = AnalyzeOptions::defaults_for_input("");
+        let mut analyzer = FrameAnalyzer::new(&options).expect("default config should be valid");
+        let frame = vec![16_u8; 16 * 16];
+
+        let decision = analyzer
+            .push_luma_frame(&frame, 16, 16)
+            .expect("frame should analyze");
+
+        assert_eq!(decision.frame_index, 0);
+        assert!(decision.is_cut);
+    }
+
+    #[test]
+    fn frame_analyzer_rejects_mismatched_luma_size() {
+        let options = AnalyzeOptions::defaults_for_input("");
+        let mut analyzer = FrameAnalyzer::new(&options).expect("default config should be valid");
+
+        let error = analyzer
+            .push_luma_frame(&[0; 15], 4, 4)
+            .expect_err("mismatched luma size should fail");
+
+        assert!(matches!(error, crate::SCuiseiError::Config(_)));
     }
 }
